@@ -1,0 +1,68 @@
+name: Verify nexa container
+on:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build image
+        run: docker build -t nexa-verify .
+      - name: Missing UUID must fail fast
+        run: |
+          set +e
+          out=$(docker run --rm nexa-verify 2>&1); code=$?
+          echo "$out"; echo "exit=$code"
+          [ "$code" -ne 0 ] && echo "$out" | grep -q "UUID environment variable is not set"
+      - name: Start with UUID and random WS_PATH
+        run: |
+          WS_PATH="/verify-$(openssl rand -hex 6)"
+          echo "WS_PATH=$WS_PATH" >> "$GITHUB_ENV"
+          docker run -d --name nexa -e UUID="$(cat /proc/sys/kernel/random/uuid)" -e WS_PATH="$WS_PATH" -e PORT=8080 -p 18088:8080 nexa-verify
+          for i in $(seq 1 30); do
+            docker logs nexa 2>&1 | grep -q "Listening on 0.0.0.0:8080" && break
+            sleep 1
+          done
+          docker logs nexa
+          sleep 6   # survive at least one 5s watchdog cycle
+          [ "$(docker inspect -f '{{.State.Running}}' nexa)" = "true" ]
+      - name: Decoy page on /, 404 elsewhere
+        run: |
+          curl -fsS http://127.0.0.1:18088/ | grep -q "<title>notes</title>"
+          code=$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18088/no-such-path)
+          echo "unknown path -> $code"; [ "$code" = "404" ]
+      - name: WS_PATH is proxied to Xray, not the decoy page
+        run: |
+          body=$(curl -s "http://127.0.0.1:18088${WS_PATH}" || true)
+          echo "WS_PATH body: ${body:0:200}"
+          ! echo "$body" | grep -q "<title>notes</title>"
+      - name: WS_PATH matching is prefix, not exact (finding 2026-12-30)
+        run: |
+          # Sibling path sharing the WS_PATH prefix also reaches Xray:
+          body=$(curl -s "http://127.0.0.1:18088${WS_PATH}xyz" || true)
+          echo "prefix sibling body: ${body:0:200}"
+          ! echo "$body" | grep -q "<title>notes</title>"
+          # A path that does not start with WS_PATH does not:
+          code=$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:18088${WS_PATH%?}")
+          echo "shorter path -> $code"; [ "$code" = "404" ]
+      - name: UUID check tests presence, not format (finding 2026-12-30)
+        run: |
+          set +e
+          out=$(timeout 15 docker run --rm -e UUID=not-a-uuid -e WS_PATH=/verify-fmt nexa-verify 2>&1); code=$?
+          echo "$out" | tail -5; echo "exit=$code"
+          # entrypoint must NOT reject it as missing; whatever happens later
+          # (xray -test failure or a running container) is recorded, not assumed.
+          ! echo "$out" | grep -q "UUID environment variable is not set"
+      - name: Killing xray must take the container down
+        run: |
+          docker exec nexa sh -c 'kill $(pidof xray)' || docker exec nexa pkill xray
+          for i in $(seq 1 15); do
+            [ "$(docker inspect -f '{{.State.Running}}' nexa)" = "false" ] && break
+            sleep 1
+          done
+          docker logs nexa || true
+          [ "$(docker inspect -f '{{.State.Running}}' nexa)" = "false" ]
+          [ "$(docker inspect -f '{{.State.ExitCode}}' nexa)" != "0" ]
