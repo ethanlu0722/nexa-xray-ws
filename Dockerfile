@@ -5,7 +5,7 @@ FROM alpine:3.20
 # downloads it at startup only when TUNNEL_TOKEN is set.
 RUN apk add --no-cache ca-certificates curl unzip nginx \
     && curl -fsSL -o /tmp/xray.zip \
-       https://github.com/XTLS/Xray-core/releases/latest/download/Xray-linux-64.zip \
+       https://github.com/XTLS/Xray-core/releases/download/v26.12.31/Xray-linux-64.zip \
     && unzip -o /tmp/xray.zip -d /usr/local/bin xray \
     && chmod +x /usr/local/bin/xray \
     && rm -f /tmp/xray.zip \
